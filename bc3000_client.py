@@ -182,7 +182,6 @@ def parse_bc3000_data(raw_data: str) -> dict:
              try: return int(s)
              except: return 0
              
-        # WBC Groups
         res = []
         res.append({"parameter": "WBC", "value": safe_int(data[0:4])/10, "unit": "10^9/L"})
         res.append({"parameter": "LYM#", "value": safe_int(data[4:8])/10, "unit": "10^9/L"})
@@ -254,16 +253,22 @@ def start_reader():
                                parity=PARITY, 
                                stopbits=STOP_BITS, 
                                bytesize=BYTE_SIZE, 
-                               timeout=1,
+                               timeout=0.1,  # Non-blocking read mostly
                                write_timeout=1) as ser:
                 
                 print("--- Serial Connected ---")
                 serial_is_connected = True
+                
+                # Clear buffer on connect to avoid processing stale data
+                ser.reset_input_buffer()
+                print("--- Input Buffer Cleared ---")
+
                 print("--- Serial Connected ---")
                 serial_is_connected = True
                 send_to_backend('status', {'status': 'listening', 'message': f'Listening on {SERIAL_PORT}'})
 
                 last_health_check = time.time()
+                input_buffer = b""
                 
                 while True:
                     try:
@@ -285,35 +290,72 @@ def start_reader():
                             last_health_check = current_time
                             print(f"[Serial] Health check OK at {current_time:.0f}")
                         
-                        # Try to read data - this will raise exception if device is disconnected
+                        # Read Loop with STX/ETX Framing
                         if ser.in_waiting > 0:
-                            # Logic from user: read until newline
-                            line = ser.readline().decode('utf-8', errors='replace').strip()
-                            if line:
-                                print(f"[Serial] Received {len(line)} chars")
+                            # Read in chunks
+                            chunk = ser.read(ser.in_waiting)
+                            if chunk:
+                                # Log raw bytes for debugging
+                                if os.path.exists("bc3000_raw.log") and os.path.getsize("bc3000_raw.log") > 10 * 1024 * 1024:
+                                     # Rotate log if > 10MB
+                                     try:
+                                         os.rename("bc3000_raw.log", "bc3000_raw.log.bak")
+                                     except: pass
+                                     
+                                with open("bc3000_raw.log", "ab") as logparams:
+                                    logparams.write(chunk)
                                 
-                                # Send 'receiving' status
-                                send_to_backend('status', {'status': 'receiving_data', 'message': 'Receiving Data...'})
+                                input_buffer += chunk
                                 
-                                # Parse
-                                parsed = parse_bc3000_data(line)
-                                if parsed:
-                                    pprint(parsed['sample_info'])
-                                    # Send to backend
-                                    send_to_backend('data', parsed)
-                                    send_to_backend('status', {'status': 'data_processed', 'message': f'Data Processed'})
-                                    # Brief delay then back to listening
-                                    time.sleep(2)
-                                    send_to_backend('status', {'status': 'listening', 'message': 'Listening for Data...'})
-                                else:
-                                    print(f"[Serial] Failed to parse: {line[:20]}...")
-                        
-                        time.sleep(0.01)
+                                # Process buffer for complete frames
+                                # Frame format: STX (\x02) ... ETX/EOF (\x1a)
+                                while b'\x02' in input_buffer and b'\x1a' in input_buffer:
+                                    stx_index = input_buffer.find(b'\x02')
+                                    etx_index = input_buffer.find(b'\x1a')
+                                    
+                                    if etx_index > stx_index:
+                                        # We have a full packet
+                                        packet = input_buffer[stx_index:etx_index+1]
+                                        
+                                        # Decode and process
+                                        try:
+                                            # Remove control chars for parsing logic
+                                            decoded_data = packet.decode('utf-8', errors='replace')
+                                            
+                                            print(f"[Serial] Processing packet: {len(packet)} bytes")
+                                            parsed = parse_bc3000_data(decoded_data)
+                                            if parsed:
+                                                pprint(parsed['sample_info'])
+                                                send_to_backend('data', parsed)
+                                                send_to_backend('status', {'status': 'data_processed', 'message': f'Data Processed'})
+                                            else:
+                                                 print(f"[Serial] Failed to parse extracted packet")
+                                                 
+                                        except Exception as e:
+                                            print(f"[Serial] Packet processing error: {e}")
+                                            
+                                        # Remove processed part from buffer
+                                        input_buffer = input_buffer[etx_index+1:]
+                                        
+                                    elif etx_index < stx_index:
+                                        # Orphaned ETX before STX, discard garbage
+                                        input_buffer = input_buffer[stx_index:]
+                                    else:
+                                        # Should not happen given the while logic
+                                        break
+                                        
+                                # Safety: Trim buffer if it gets too large (e.g. no ETX found)
+                                if len(input_buffer) > 10000:
+                                    print("[Serial] Buffer too large, clearing...")
+                                    input_buffer = b""
+                                
+                        time.sleep(0.05)
                         
                     except (serial.SerialException, OSError, IOError) as e:
                         # Any exception in the read loop means disconnection
                         print(f"[Serial] I/O Error detected: {e}")
                         raise serial.SerialException(f"Connection lost: {e}")
+
 
                     
                             # time.sleep(0.01)
